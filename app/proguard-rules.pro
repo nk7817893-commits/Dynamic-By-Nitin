@@ -1,0 +1,2 @@
+-keep class com.realme.livealerts.hyperos.** { *; }
+-dontwarn android.os.SystemProperties

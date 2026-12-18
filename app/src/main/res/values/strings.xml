@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Live Alerts</string>
+    <string name="accessibility_service_label">Live Alerts Overlay Engine</string>
+    <string name="accessibility_service_description">Renders Realme UI Live Alerts around the POCO M4 5G waterdrop notch using zero-lag hardware-accelerated TYPE_ACCESSIBILITY_OVERLAY without draining RAM or battery.</string>
+    <string name="notification_listener_label">Live Alerts Smart Filter</string>
+</resources>
