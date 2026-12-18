@@ -30,6 +30,7 @@ class MainActivity : AppCompatActivity() {
     private val phonePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
+        AlertStateBus.notifyPermissionsUpdated()
         refreshDashboardStatus()
     }
 
@@ -81,7 +82,8 @@ class MainActivity : AppCompatActivity() {
             phonePermissionLauncher.launch(
                 arrayOf(
                     Manifest.permission.READ_PHONE_STATE,
-                    Manifest.permission.ANSWER_PHONE_CALLS
+                    Manifest.permission.ANSWER_PHONE_CALLS,
+                    Manifest.permission.READ_CALL_LOG
                 )
             )
         }
@@ -215,6 +217,8 @@ class MainActivity : AppCompatActivity() {
         val phoneOk = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) ==
             PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ANSWER_PHONE_CALLS) ==
+            PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) ==
             PackageManager.PERMISSION_GRANTED
 
         val green = ContextCompat.getColor(this, R.color.accent_green)
@@ -232,9 +236,13 @@ class MainActivity : AppCompatActivity() {
         binding.tvStatusBattery.setTextColor(if (batteryOk) green else amber)
         binding.btnSetupBattery.text = if (batteryOk) "Done" else "Allow"
 
-        binding.tvStatusPhone.text = if (phoneOk) "Granted • Call Controls Ready" else "Optional • Tap Grant"
-        binding.tvStatusPhone.setTextColor(if (phoneOk) green else ContextCompat.getColor(this, R.color.text_secondary))
-        binding.btnSetupPhone.text = if (phoneOk) "Granted" else "Grant"
+        binding.tvStatusPhone.text = if (phoneOk) {
+            "Granted • Real Incoming/Outgoing & End Call Active"
+        } else {
+            "Required for Real Call Detection & End Call"
+        }
+        binding.tvStatusPhone.setTextColor(if (phoneOk) green else amber)
+        binding.btnSetupPhone.text = if (phoneOk) "Phone & Call Permissions Granted" else "Grant Phone & Call Permission"
 
         if (accEnabled && notifEnabled) {
             binding.tvEngineStatusPill.text = "Engine: Running (90Hz)"

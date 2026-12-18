@@ -11,10 +11,12 @@ enum class AlertStage {
 }
 
 enum class AlertCategory(val priority: Int) {
-    CALL(5),
-    NAVIGATION(4),
-    TIMER(3),
-    MUSIC(2),
+    CALL(7),
+    NAVIGATION(6),
+    TIMER(5),
+    TORCH(4),
+    MUSIC(3),
+    HOTSPOT(2),
     CHARGING(1)
 }
 
@@ -65,6 +67,21 @@ sealed class LiveAlertPayload(val category: AlertCategory) {
         val contentIntent: PendingIntent? = null,
         val isSimulated: Boolean = false
     ) : LiveAlertPayload(AlertCategory.TIMER)
+
+    data class TorchAlert(
+        val cameraId: String,
+        val label: String = "Torch ON",
+        val detail: String = "Flashlight is active",
+        val isSimulated: Boolean = false
+    ) : LiveAlertPayload(AlertCategory.TORCH)
+
+    data class HotspotAlert(
+        val title: String = "Hotspot ON",
+        val subtitle: String = "Personal Hotspot is active",
+        val key: String? = null,
+        val contentIntent: PendingIntent? = null,
+        val isSimulated: Boolean = false
+    ) : LiveAlertPayload(AlertCategory.HOTSPOT)
 
     data class ChargingAlert(
         val batteryPct: Int,

@@ -9,20 +9,21 @@ import android.graphics.Shader
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import com.realme.livealerts.hyperos.model.AlertCategory
 import com.realme.livealerts.hyperos.model.AlertStage
 import com.realme.livealerts.hyperos.model.LiveAlertPayload
 import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Central low-overhead state bus bridging NotificationListenerService,
- * AccessibilityService overlay engine, Telephony/Media observers, and MainActivity test panel.
+ * AccessibilityService overlay engine, Telephony/Media/Torch/Hotspot observers,
+ * and MainActivity test panel.
  */
 object AlertStateBus {
 
     interface StateListener {
         fun onActiveAlertChanged(alert: LiveAlertPayload?)
         fun onServiceStatusChanged() {}
+        fun onPermissionsUpdated() {}
     }
 
     interface ActionDelegate {
@@ -32,6 +33,8 @@ object AlertStateBus {
         fun onMusicSeekTo(positionMs: Long)
         fun onCallToggleSpeaker()
         fun onCallEnd()
+        fun onTorchTurnOff(cameraId: String)
+        fun onOpenHotspotSettings()
         fun onNavigationStop(key: String)
         fun onTimerStop(key: String)
         fun onOpenPackage(packageName: String?)
@@ -39,6 +42,14 @@ object AlertStateBus {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<StateListener>()
+
+    private val DIALER_PACKAGES = setOf(
+        "com.google.android.dialer",
+        "com.android.incallui",
+        "com.android.dialer",
+        "com.xiaomi.incallui",
+        "com.android.server.telecom"
+    )
 
     @Volatile
     var isAccessibilityRunning: Boolean = false
@@ -57,7 +68,10 @@ object AlertStateBus {
     private var realTelephonyCall: LiveAlertPayload.CallAlert? = null
     private var realNavigation: LiveAlertPayload.NavigationAlert? = null
     private var realTimer: LiveAlertPayload.TimerAlert? = null
+    private var realTorch: LiveAlertPayload.TorchAlert? = null
     private var realMusic: LiveAlertPayload.MusicAlert? = null
+    private var realHotspotBroadcast: LiveAlertPayload.HotspotAlert? = null
+    private var realHotspotNotification: LiveAlertPayload.HotspotAlert? = null
     private var realCharging: LiveAlertPayload.ChargingAlert? = null
 
     private var simulatedAlert: LiveAlertPayload? = null
@@ -93,8 +107,20 @@ object AlertStateBus {
         mainHandler.post { listeners.forEach { it.onServiceStatusChanged() } }
     }
 
+    fun notifyPermissionsUpdated() {
+        mainHandler.post { listeners.forEach { it.onPermissionsUpdated() } }
+    }
+
     fun updateTelephonyCall(call: LiveAlertPayload.CallAlert?) {
         realTelephonyCall = call
+        notifyAlertChanged()
+    }
+
+    fun onTelephonyCallEnded() {
+        realTelephonyCall = null
+        if (realCall?.packageName in DIALER_PACKAGES) {
+            realCall = null
+        }
         notifyAlertChanged()
     }
 
@@ -113,8 +139,23 @@ object AlertStateBus {
         notifyAlertChanged()
     }
 
+    fun updateTorch(torch: LiveAlertPayload.TorchAlert?) {
+        realTorch = torch
+        notifyAlertChanged()
+    }
+
     fun updateMusic(music: LiveAlertPayload.MusicAlert?) {
         realMusic = music
+        notifyAlertChanged()
+    }
+
+    fun updateHotspotBroadcast(hotspot: LiveAlertPayload.HotspotAlert?) {
+        realHotspotBroadcast = hotspot
+        notifyAlertChanged()
+    }
+
+    fun updateNotificationHotspot(hotspot: LiveAlertPayload.HotspotAlert?) {
+        realHotspotNotification = hotspot
         notifyAlertChanged()
     }
 
@@ -276,6 +317,34 @@ object AlertStateBus {
         }
     }
 
+    fun handleTurnOffTorch(cameraId: String) {
+        actionDelegate?.onTorchTurnOff(cameraId)
+    }
+
+    fun handleOpenHotspotSettings() {
+        actionDelegate?.onOpenHotspotSettings()
+    }
+
+    fun dismissCurrentBySwipe(alert: LiveAlertPayload) {
+        when (alert) {
+            is LiveAlertPayload.MusicAlert -> {
+                if (alert.isSimulated) {
+                    clearSimulatedAlert()
+                } else {
+                    realMusic = null
+                    notifyAlertChanged()
+                }
+            }
+            is LiveAlertPayload.ChargingAlert -> {
+                realCharging = null
+                notifyAlertChanged()
+            }
+            is LiveAlertPayload.NavigationAlert -> if (alert.isSimulated) clearSimulatedAlert()
+            is LiveAlertPayload.CallAlert -> if (alert.isSimulated) clearSimulatedAlert()
+            else -> Unit
+        }
+    }
+
     fun handleStopTrackingOrTimer(alert: LiveAlertPayload) {
         if ((alert as? LiveAlertPayload.NavigationAlert)?.isSimulated == true) {
             clearSimulatedAlert()
@@ -292,6 +361,14 @@ object AlertStateBus {
                 actionDelegate?.onTimerStop(alert.key)
                 notifyAlertChanged()
             }
+            is LiveAlertPayload.TorchAlert -> {
+                actionDelegate?.onTorchTurnOff(alert.cameraId)
+            }
+            is LiveAlertPayload.HotspotAlert -> {
+                realHotspotBroadcast = null
+                realHotspotNotification = null
+                notifyAlertChanged()
+            }
             is LiveAlertPayload.ChargingAlert -> {
                 realCharging = null
                 notifyAlertChanged()
@@ -304,11 +381,14 @@ object AlertStateBus {
         simulatedAlert?.let { return it }
 
         val mergedCall = mergeCallSources()
+        val mergedHotspot = mergeHotspotSources()
         val candidates = listOfNotNull(
             mergedCall,
             realNavigation,
             realTimer,
+            realTorch,
             realMusic,
+            mergedHotspot,
             realCharging
         )
         return candidates.maxByOrNull { it.category.priority }
@@ -320,11 +400,20 @@ object AlertStateBus {
         return when {
             telCall != null && notifCall != null -> notifCall.copy(
                 isSpeakerOn = telCall.isSpeakerOn,
-                isIncoming = telCall.isIncoming
+                isIncoming = telCall.isIncoming,
+                startTimeElapsedMs = if (telCall.isIncoming) {
+                    telCall.startTimeElapsedMs
+                } else {
+                    minOf(telCall.startTimeElapsedMs, notifCall.startTimeElapsedMs)
+                }
             )
             telCall != null -> telCall
             else -> notifCall
         }
+    }
+
+    private fun mergeHotspotSources(): LiveAlertPayload.HotspotAlert? {
+        return realHotspotNotification ?: realHotspotBroadcast
     }
 
     private fun notifyAlertChanged() {

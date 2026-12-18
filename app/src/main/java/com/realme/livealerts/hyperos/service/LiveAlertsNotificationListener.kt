@@ -13,7 +13,8 @@ import java.lang.ref.WeakReference
 /**
  * Smart Notification Filter service.
  * Strictly ignores chats/WhatsApp/SMS/social notifications and surfaces ONLY
- * active Calls, Live Navigation/Tracking, and active Timers.
+ * active Calls (CallStyle / CATEGORY_CALL / Dialer), Live Navigation/Tracking,
+ * active Timers, and ongoing Personal Hotspot status.
  * Also provides the NotificationListener ComponentName required by MediaSessionManager.
  */
 class LiveAlertsNotificationListener : NotificationListenerService() {
@@ -21,6 +22,7 @@ class LiveAlertsNotificationListener : NotificationListenerService() {
     private var activeCallKey: String? = null
     private var activeNavKey: String? = null
     private var activeTimerKey: String? = null
+    private var activeHotspotKey: String? = null
     private val suppressedKeys = HashSet<String>()
 
     override fun onListenerConnected() {
@@ -35,6 +37,7 @@ class LiveAlertsNotificationListener : NotificationListenerService() {
         AlertStateBus.updateNotificationCall(null)
         AlertStateBus.updateNavigation(null)
         AlertStateBus.updateTimer(null)
+        AlertStateBus.updateNotificationHotspot(null)
         instanceRef = null
         super.onListenerDisconnected()
     }
@@ -44,7 +47,6 @@ class LiveAlertsNotificationListener : NotificationListenerService() {
         if (sbn.key in suppressedKeys) return
 
         val match = SmartNotificationFilter.evaluateNotification(sbn) ?: run {
-            // If an existing tracked key updated into a non-matching notification, clear it
             handleKeyRemoved(sbn.key)
             return
         }
@@ -54,7 +56,8 @@ class LiveAlertsNotificationListener : NotificationListenerService() {
             AlertCategory.CALL -> {
                 activeCallKey = sbn.key
                 val isIncoming = (sbn.notification.flags and Notification.FLAG_INSISTENT) != 0 ||
-                    match.subtitle.contains("incoming", ignoreCase = true)
+                    match.subtitle.contains("incoming", ignoreCase = true) ||
+                    match.subtitle.contains("ringing", ignoreCase = true)
                 AlertStateBus.updateNotificationCall(
                     LiveAlertPayload.CallAlert(
                         callerName = match.title,
@@ -94,6 +97,17 @@ class LiveAlertsNotificationListener : NotificationListenerService() {
                     )
                 )
             }
+            AlertCategory.HOTSPOT -> {
+                activeHotspotKey = sbn.key
+                AlertStateBus.updateNotificationHotspot(
+                    LiveAlertPayload.HotspotAlert(
+                        title = "Hotspot ON",
+                        subtitle = match.subtitle,
+                        key = sbn.key,
+                        contentIntent = pendingIntent
+                    )
+                )
+            }
             else -> Unit
         }
     }
@@ -116,6 +130,10 @@ class LiveAlertsNotificationListener : NotificationListenerService() {
         if (key == activeTimerKey) {
             activeTimerKey = null
             AlertStateBus.updateTimer(null)
+        }
+        if (key == activeHotspotKey) {
+            activeHotspotKey = null
+            AlertStateBus.updateNotificationHotspot(null)
         }
     }
 

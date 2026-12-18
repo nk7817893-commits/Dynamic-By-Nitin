@@ -10,12 +10,14 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.hardware.camera2.CameraManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -36,8 +38,10 @@ import com.realme.livealerts.hyperos.util.HyperOsHelper
 /**
  * Persistent Xiaomi HyperOS 1.0 AccessibilityService hosting the ENTIRE Dynamic Island engine:
  * - TYPE_ACCESSIBILITY_OVERLAY WindowManager controller (survives Recent Apps clear)
- * - MediaSessionManager playback & album art observer
+ * - MediaSessionManager playback & album art observer (stays open when paused)
  * - TelephonyCallback / PhoneStateListener call state & Telecom controls
+ * - CameraManager.TorchCallback flashlight monitor & direct toggle
+ * - Personal Hotspot (WIFI_AP_STATE_CHANGED + WifiManager reflection) monitor
  * - Power / Charging broadcast receiver
  */
 class LiveAlertsAccessibilityService : AccessibilityService(),
@@ -56,12 +60,15 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
     private var telephonyCallback: Any? = null
     @Suppress("DEPRECATION")
     private var legacyPhoneListener: PhoneStateListener? = null
+    private var isTelephonyRegistered = false
+    private var wasInTelephonyCall = false
     private var callStartElapsedMs: Long = 0L
 
+    private var cameraManager: CameraManager? = null
+    private var isTorchCallbackRegistered = false
+    private var activeTorchCameraId: String? = null
+
     private var cachedAlbumArt: Bitmap? = null
-    private val clearPausedMusicRunnable = Runnable {
-        AlertStateBus.updateMusic(null)
-    }
 
     private val activeSessionsListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
@@ -78,18 +85,59 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
         }
 
         override fun onSessionDestroyed() {
-            mainHandler.removeCallbacks(clearPausedMusicRunnable)
             activeMediaController?.unregisterCallback(this)
             activeMediaController = null
             AlertStateBus.updateMusic(null)
         }
     }
 
-    private val powerReceiver = object : BroadcastReceiver() {
+    private val torchCallback = object : CameraManager.TorchCallback() {
+        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+            if (enabled) {
+                activeTorchCameraId = cameraId
+                AlertStateBus.updateTorch(
+                    LiveAlertPayload.TorchAlert(
+                        cameraId = cameraId,
+                        label = "Torch ON",
+                        detail = "Flashlight is active"
+                    )
+                )
+            } else if (activeTorchCameraId == null || activeTorchCameraId == cameraId) {
+                activeTorchCameraId = null
+                AlertStateBus.updateTorch(null)
+            }
+        }
+
+        override fun onTorchModeUnavailable(cameraId: String) {
+            if (activeTorchCameraId == cameraId) {
+                activeTorchCameraId = null
+                AlertStateBus.updateTorch(null)
+            }
+        }
+    }
+
+    private val systemBroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_POWER_CONNECTED -> publishChargingAlert(autoHide = true)
                 Intent.ACTION_POWER_DISCONNECTED -> AlertStateBus.updateCharging(null, 0L)
+                WIFI_AP_STATE_CHANGED_ACTION -> {
+                    val state = intent.getIntExtra(EXTRA_WIFI_AP_STATE, -1)
+                    when (state) {
+                        WIFI_AP_STATE_ENABLED -> {
+                            AlertStateBus.updateHotspotBroadcast(
+                                LiveAlertPayload.HotspotAlert(
+                                    title = "Hotspot ON",
+                                    subtitle = "Personal Hotspot is active"
+                                )
+                            )
+                        }
+                        WIFI_AP_STATE_DISABLED, WIFI_AP_STATE_DISABLING -> {
+                            AlertStateBus.updateHotspotBroadcast(null)
+                        }
+                        else -> syncHotspotViaReflection()
+                    }
+                }
             }
         }
     }
@@ -106,7 +154,9 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
 
         initMediaSessionObserver()
         initTelephonyObserver()
-        registerPowerReceiver()
+        initTorchObserver()
+        registerSystemBroadcasts()
+        syncHotspotViaReflection()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -118,8 +168,8 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(clearPausedMusicRunnable)
-        unregisterPowerReceiver()
+        unregisterSystemBroadcasts()
+        unregisterTorchObserver()
         unregisterTelephonyObserver()
         unregisterMediaObserver()
         AlertStateBus.unregisterListener(this)
@@ -143,9 +193,14 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
     }
 
     override fun onServiceStatusChanged() {
-        // Re-attempt MediaSession binding when Notification Listener becomes active
         if (!isMediaListenerRegistered && HyperOsHelper.isNotificationListenerEnabled(this)) {
             initMediaSessionObserver()
+        }
+    }
+
+    override fun onPermissionsUpdated() {
+        if (!isTelephonyRegistered) {
+            initTelephonyObserver()
         }
     }
 
@@ -184,6 +239,8 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
         val chosen = controllers?.firstOrNull {
             val state = it.playbackState?.state
             state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
+        } ?: controllers?.firstOrNull {
+            it.playbackState?.state == PlaybackState.STATE_PAUSED
         } ?: controllers?.firstOrNull()
 
         if (chosen?.sessionToken != activeMediaController?.sessionToken) {
@@ -198,7 +255,6 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
         val controller = activeMediaController
         val pb = controller?.playbackState
         if (controller == null || pb == null) {
-            mainHandler.removeCallbacks(clearPausedMusicRunnable)
             AlertStateBus.updateMusic(null)
             return
         }
@@ -207,17 +263,20 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
         val isPlaying = state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
         val isPaused = state == PlaybackState.STATE_PAUSED
 
+        // Keep Dynamic Island visible on STATE_PAUSED so user can resume anytime;
+        // hide only when stopped/closed (STATE_NONE / STATE_STOPPED / STATE_ERROR).
         if (!isPlaying && !isPaused) {
-            mainHandler.removeCallbacks(clearPausedMusicRunnable)
             AlertStateBus.updateMusic(null)
             return
         }
 
         val meta = controller.metadata
         val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
-            ?: "Playing Media"
+            ?: resolveCleanAppName(controller.packageName)
         val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
-            ?: controller.packageName
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)?.takeIf { it.isNotBlank() }
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)?.takeIf { it.isNotBlank() }
+            ?: resolveCleanAppName(controller.packageName)
         val duration = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0L) ?: 0L
 
         val rawArt = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
@@ -239,11 +298,16 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
             accentColor = Color.parseColor("#38BDF8")
         )
         AlertStateBus.updateMusic(alert)
+    }
 
-        mainHandler.removeCallbacks(clearPausedMusicRunnable)
-        if (isPaused) {
-            // Keep brief grace window so user can tap Play again, then stay 100% idle hidden
-            mainHandler.postDelayed(clearPausedMusicRunnable, 8_000L)
+    private fun resolveCleanAppName(packageName: String?): String {
+        if (packageName.isNullOrBlank()) return "Music Player"
+        KNOWN_MEDIA_APPS[packageName]?.let { return it }
+        return try {
+            val appInfo = packageManager.getApplicationInfo(packageName, 0)
+            packageManager.getApplicationLabel(appInfo).toString().ifBlank { "Music Player" }
+        } catch (_: Throwable) {
+            "Music Player"
         }
     }
 
@@ -261,6 +325,7 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
     // --- TelephonyCallback / Call Controls ---
 
     private fun initTelephonyObserver() {
+        if (isTelephonyRegistered) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -273,7 +338,7 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
                     override fun onCallStateChanged(state: Int) {
-                        handleTelephonyState(state)
+                        handleTelephonyState(state, null)
                     }
                 }
                 telephonyCallback = cb
@@ -283,14 +348,16 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
                 val listener = object : PhoneStateListener() {
                     @Deprecated("Deprecated in Java")
                     override fun onCallStateChanged(state: Int, phoneNumber: String?) {
-                        handleTelephonyState(state)
+                        handleTelephonyState(state, phoneNumber)
                     }
                 }
                 legacyPhoneListener = listener
                 @Suppress("DEPRECATION")
                 tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
             }
+            isTelephonyRegistered = true
         } catch (_: SecurityException) {
+            isTelephonyRegistered = false
         }
     }
 
@@ -304,17 +371,21 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
                 legacyPhoneListener?.let { tm.listen(it, PhoneStateListener.LISTEN_NONE) }
             }
         } catch (_: Throwable) {
+        } finally {
+            isTelephonyRegistered = false
         }
     }
 
-    private fun handleTelephonyState(state: Int) {
+    private fun handleTelephonyState(state: Int, phoneNumber: String?) {
         when (state) {
             TelephonyManager.CALL_STATE_RINGING -> {
+                wasInTelephonyCall = true
                 callStartElapsedMs = SystemClock.elapsedRealtime()
+                val callerLabel = phoneNumber?.takeIf { it.isNotBlank() } ?: "Incoming Call"
                 AlertStateBus.updateTelephonyCall(
                     LiveAlertPayload.CallAlert(
-                        callerName = "Incoming Call",
-                        statusText = "Ringing",
+                        callerName = callerLabel,
+                        statusText = "Incoming Call",
                         startTimeElapsedMs = callStartElapsedMs,
                         isIncoming = true,
                         isSpeakerOn = isSpeakerActive(),
@@ -323,12 +394,14 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
                 )
             }
             TelephonyManager.CALL_STATE_OFFHOOK -> {
-                if (callStartElapsedMs == 0L) {
+                if (!wasInTelephonyCall || callStartElapsedMs == 0L) {
                     callStartElapsedMs = SystemClock.elapsedRealtime()
                 }
+                wasInTelephonyCall = true
+                val callerLabel = phoneNumber?.takeIf { it.isNotBlank() } ?: "Active Call"
                 AlertStateBus.updateTelephonyCall(
                     LiveAlertPayload.CallAlert(
-                        callerName = "Active Call",
+                        callerName = callerLabel,
                         statusText = "In Call",
                         startTimeElapsedMs = callStartElapsedMs,
                         isIncoming = false,
@@ -339,25 +412,82 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
             }
             TelephonyManager.CALL_STATE_IDLE -> {
                 callStartElapsedMs = 0L
-                AlertStateBus.updateTelephonyCall(null)
+                if (wasInTelephonyCall) {
+                    wasInTelephonyCall = false
+                    AlertStateBus.onTelephonyCallEnded()
+                } else {
+                    AlertStateBus.updateTelephonyCall(null)
+                }
             }
         }
     }
 
-    // --- Power / Charging Receiver ---
+    // --- CameraManager.TorchCallback ---
 
-    private fun registerPowerReceiver() {
+    private fun initTorchObserver() {
+        if (isTorchCallbackRegistered) return
+        val cm = getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
+        cameraManager = cm
+        try {
+            cm.registerTorchCallback(torchCallback, mainHandler)
+            isTorchCallbackRegistered = true
+        } catch (_: Throwable) {
+            isTorchCallbackRegistered = false
+        }
+    }
+
+    private fun unregisterTorchObserver() {
+        if (!isTorchCallbackRegistered) return
+        try {
+            cameraManager?.unregisterTorchCallback(torchCallback)
+        } catch (_: Throwable) {
+        } finally {
+            isTorchCallbackRegistered = false
+        }
+    }
+
+    // --- System Broadcasts (Power + Hotspot) ---
+
+    private fun registerSystemBroadcasts() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(WIFI_AP_STATE_CHANGED_ACTION)
         }
-        ContextCompat.registerReceiver(this, powerReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        ContextCompat.registerReceiver(this, systemBroadcastReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
     }
 
-    private fun unregisterPowerReceiver() {
+    private fun unregisterSystemBroadcasts() {
         try {
-            unregisterReceiver(powerReceiver)
+            unregisterReceiver(systemBroadcastReceiver)
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun syncHotspotViaReflection() {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        val enabled = try {
+            val method = wm.javaClass.getDeclaredMethod("isWifiApEnabled")
+            method.isAccessible = true
+            method.invoke(wm) as? Boolean ?: false
+        } catch (_: Throwable) {
+            try {
+                val stateMethod = wm.javaClass.getDeclaredMethod("getWifiApState")
+                stateMethod.isAccessible = true
+                (stateMethod.invoke(wm) as? Int) == WIFI_AP_STATE_ENABLED
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        if (enabled) {
+            AlertStateBus.updateHotspotBroadcast(
+                LiveAlertPayload.HotspotAlert(
+                    title = "Hotspot ON",
+                    subtitle = "Personal Hotspot is active"
+                )
+            )
+        } else {
+            AlertStateBus.updateHotspotBroadcast(null)
         }
     }
 
@@ -449,6 +579,20 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
         }
     }
 
+    override fun onTorchTurnOff(cameraId: String) {
+        val cm = cameraManager ?: (getSystemService(Context.CAMERA_SERVICE) as? CameraManager) ?: return
+        try {
+            cm.setTorchMode(cameraId, false)
+            activeTorchCameraId = null
+            AlertStateBus.updateTorch(null)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onOpenHotspotSettings() {
+        HyperOsHelper.openHotspotSettings(this)
+    }
+
     override fun onNavigationStop(key: String) {
         LiveAlertsNotificationListener.dismissTrackedNotification(key)
     }
@@ -475,5 +619,26 @@ class LiveAlertsAccessibilityService : AccessibilityService(),
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn
         }
+    }
+
+    companion object {
+        private const val WIFI_AP_STATE_CHANGED_ACTION = "android.net.wifi.WIFI_AP_STATE_CHANGED"
+        private const val EXTRA_WIFI_AP_STATE = "wifi_state"
+        private const val WIFI_AP_STATE_DISABLING = 10
+        private const val WIFI_AP_STATE_DISABLED = 11
+        private const val WIFI_AP_STATE_ENABLED = 13
+
+        private val KNOWN_MEDIA_APPS = mapOf(
+            "com.google.android.apps.youtube.music" to "YouTube Music",
+            "com.google.android.youtube" to "YouTube",
+            "com.spotify.music" to "Spotify",
+            "com.apple.android.music" to "Apple Music",
+            "com.amazon.mp3" to "Amazon Music",
+            "com.jio.media.jiobeats" to "JioSaavn",
+            "com.bsbportal.music" to "Wynk Music",
+            "com.gaana" to "Gaana",
+            "com.miui.player" to "Mi Music",
+            "com.android.chrome" to "Chrome"
+        )
     }
 }

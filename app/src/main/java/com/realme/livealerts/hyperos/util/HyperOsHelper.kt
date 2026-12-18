@@ -23,8 +23,8 @@ object HyperOsHelper {
         val enabledServices = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
         val targetClass = LiveAlertsAccessibilityService::class.java.name
         return enabledServices.any {
-            val info = it.resolveInfo?.serviceInfo
-            info?.packageName == context.packageName && info?.name == targetClass
+            val si = it.resolveInfo?.serviceInfo
+            si?.packageName == context.packageName && si?.name == targetClass
         }
     }
 
@@ -134,6 +134,29 @@ object HyperOsHelper {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startSafely(context, appDetails)
+        }
+    }
+
+    fun openHotspotSettings(context: Context) {
+        val candidates = listOf(
+            Intent().apply {
+                component = ComponentName(
+                    "com.android.settings",
+                    "com.android.settings.TetherSettings"
+                )
+            },
+            Intent().apply {
+                component = ComponentName(
+                    "com.android.settings",
+                    "com.android.settings.Settings\$TetherSettingsActivity"
+                )
+            },
+            Intent(Settings.ACTION_WIRELESS_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (startSafely(context, intent)) return
         }
     }
 

@@ -210,6 +210,21 @@
                     android:padding="8dp"
                     android:src="@drawable/ic_close" />
             </LinearLayout>
+
+            <!-- Compact Single Action Pill (Torch Off / Hotspot Settings) -->
+            <TextView
+                android:id="@+id/btnCompactSingleAction"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:background="@drawable/bg_pill_chip"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="Turn Off"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
         </LinearLayout>
 
         <!-- STAGE 3: FULL EXPANDED CARD -->

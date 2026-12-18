@@ -11,6 +11,57 @@ import org.junit.Test
 class SmartNotificationFilterTest {
 
     @Test
+    fun dialerOngoingCall_andCallStyle_areAccepted() {
+        assertTrue(
+            SmartNotificationFilter.isActiveCallNotification(
+                packageName = "com.google.android.dialer",
+                category = "",
+                template = "",
+                isOngoing = true,
+                title = "Mom",
+                text = "Ongoing call"
+            )
+        )
+        assertTrue(
+            SmartNotificationFilter.isActiveCallNotification(
+                packageName = "com.android.incallui",
+                category = Notification.CATEGORY_CALL,
+                template = "android.app.Notification\$CallStyle",
+                isOngoing = true,
+                title = "Aarav",
+                text = "00:15"
+            )
+        )
+    }
+
+    @Test
+    fun missedCallNotification_isRejected() {
+        assertFalse(
+            SmartNotificationFilter.isActiveCallNotification(
+                packageName = "com.google.android.dialer",
+                category = Notification.CATEGORY_MISSED_CALL,
+                template = "",
+                isOngoing = false,
+                title = "Missed call",
+                text = "Mom"
+            )
+        )
+    }
+
+    @Test
+    fun systemHotspotOngoingNotification_isAccepted() {
+        assertTrue(
+            SmartNotificationFilter.isHotspotNotification(
+                packageName = "com.android.settings",
+                isOngoing = true,
+                title = "Portable hotspot is active",
+                text = "1 device connected",
+                subText = ""
+            )
+        )
+    }
+
+    @Test
     fun navigationPackageOngoing_isAccepted() {
         val accepted = SmartNotificationFilter.isNavigationOrTracking(
             packageName = "com.google.android.apps.maps",

@@ -28,6 +28,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import android.view.animation.AccelerateInterpolator
 import androidx.dynamicanimation.animation.FloatValueHolder
 import androidx.dynamicanimation.animation.SpringAnimation
 import androidx.dynamicanimation.animation.SpringForce
@@ -88,6 +89,7 @@ class DynamicIslandOverlayController(
     private val btnCompactEndCall: ImageButton
     private val btnCompactOpen: ImageButton
     private val btnCompactStop: ImageButton
+    private val btnCompactSingleAction: TextView
 
     // Stage 3
     private val stage3ExpandedContainer: LinearLayout
@@ -158,6 +160,7 @@ class DynamicIslandOverlayController(
         btnCompactEndCall = root.findViewById(R.id.btnCompactEndCall)
         btnCompactOpen = root.findViewById(R.id.btnCompactOpen)
         btnCompactStop = root.findViewById(R.id.btnCompactStop)
+        btnCompactSingleAction = root.findViewById(R.id.btnCompactSingleAction)
 
         stage3ExpandedContainer = root.findViewById(R.id.stage3ExpandedContainer)
         expandedHeaderRow = root.findViewById(R.id.expandedHeaderRow)
@@ -303,11 +306,14 @@ class DynamicIslandOverlayController(
                     val dy = event.rawY - downY
                     val dx = event.rawX - downX
 
-                    if ((dy < -swipeThresholdPx || vy < -650f) &&
-                        (currentStage == AlertStage.COMPACT_BAR || currentStage == AlertStage.EXPANDED_CARD)
-                    ) {
-                        transitionToStage(AlertStage.MINI_PILL)
-                        return@setOnTouchListener true
+                    if (dy < -swipeThresholdPx || vy < -650f) {
+                        if (currentStage == AlertStage.COMPACT_BAR || currentStage == AlertStage.EXPANDED_CARD) {
+                            transitionToStage(AlertStage.MINI_PILL)
+                            return@setOnTouchListener true
+                        } else if (currentStage == AlertStage.MINI_PILL) {
+                            currentAlert?.let { AlertStateBus.dismissCurrentBySwipe(it) }
+                            return@setOnTouchListener true
+                        }
                     }
 
                     if (abs(dx) < touchSlopPx && abs(dy) < touchSlopPx) {
@@ -374,6 +380,25 @@ class DynamicIslandOverlayController(
         }
         btnCompactStop.setOnClickListener(stopAction)
         btnExpandedStop.setOnClickListener(stopAction)
+
+        btnCompactSingleAction.setOnClickListener {
+            when (val alert = currentAlert) {
+                is LiveAlertPayload.TorchAlert -> AlertStateBus.handleTurnOffTorch(alert.cameraId)
+                is LiveAlertPayload.HotspotAlert -> {
+                    if (alert.contentIntent != null) {
+                        try {
+                            alert.contentIntent.send()
+                            transitionToStage(AlertStage.MINI_PILL)
+                            return@setOnClickListener
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    AlertStateBus.handleOpenHotspotSettings()
+                    transitionToStage(AlertStage.MINI_PILL)
+                }
+                else -> Unit
+            }
+        }
     }
 
     private fun handlePillTap() {
@@ -442,13 +467,16 @@ class DynamicIslandOverlayController(
         if (targetStage == AlertStage.IDLE) {
             mainHandler.removeCallbacks(tickerRunnable)
             miniAudioWave.setPlaying(false)
-            overlayRoot.visibility = View.GONE
-            pillContainer.setLayerType(View.LAYER_TYPE_NONE, null)
             updateOutsideTouchFlag(false)
+            shrinkAndHideToIdle()
             return
         }
 
         if (!isAttached) attach()
+        pillContainer.animate().cancel()
+        pillContainer.scaleX = 1f
+        pillContainer.scaleY = 1f
+        pillContainer.alpha = 1f
         overlayRoot.visibility = View.VISIBLE
         updateOutsideTouchFlag(targetStage != AlertStage.MINI_PILL)
 
@@ -465,6 +493,33 @@ class DynamicIslandOverlayController(
         val (targetW, targetH, targetR) = targetDimensionsForStage(targetStage, currentAlert)
         animatePillTo(targetW, targetH, targetR)
         currentAlert?.let { restartTickerIfNeeded(it) }
+    }
+
+    private fun shrinkAndHideToIdle() {
+        if (overlayRoot.visibility != View.VISIBLE) {
+            pillContainer.setLayerType(View.LAYER_TYPE_NONE, null)
+            return
+        }
+        widthSpring.cancel()
+        heightSpring.cancel()
+        radiusSpring.cancel()
+        pillContainer.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        pillContainer.animate()
+            .scaleX(0.55f)
+            .scaleY(0.55f)
+            .alpha(0f)
+            .setDuration(170L)
+            .setInterpolator(AccelerateInterpolator())
+            .withEndAction {
+                if (currentStage == AlertStage.IDLE) {
+                    overlayRoot.visibility = View.GONE
+                }
+                pillContainer.scaleX = 1f
+                pillContainer.scaleY = 1f
+                pillContainer.alpha = 1f
+                pillContainer.setLayerType(View.LAYER_TYPE_NONE, null)
+            }
+            .start()
     }
 
     private fun targetDimensionsForStage(
@@ -582,6 +637,7 @@ class DynamicIslandOverlayController(
                 compactMusicControls.visibility = View.VISIBLE
                 compactCallControls.visibility = View.GONE
                 compactGenericControls.visibility = View.GONE
+                btnCompactSingleAction.visibility = View.GONE
 
                 expandedMusicSeekRow.visibility = View.VISIBLE
                 expandedDetailBanner.visibility = View.GONE
@@ -613,6 +669,7 @@ class DynamicIslandOverlayController(
                 compactMusicControls.visibility = View.GONE
                 compactCallControls.visibility = View.VISIBLE
                 compactGenericControls.visibility = View.GONE
+                btnCompactSingleAction.visibility = View.GONE
 
                 expandedMusicSeekRow.visibility = View.GONE
                 expandedDetailBanner.visibility = View.VISIBLE
@@ -643,12 +700,14 @@ class DynamicIslandOverlayController(
                 compactMusicControls.visibility = View.GONE
                 compactCallControls.visibility = View.GONE
                 compactGenericControls.visibility = View.VISIBLE
+                btnCompactSingleAction.visibility = View.GONE
 
                 expandedMusicSeekRow.visibility = View.GONE
                 expandedDetailBanner.visibility = View.VISIBLE
                 expandedMusicActions.visibility = View.GONE
                 expandedCallActions.visibility = View.GONE
                 expandedGenericActions.visibility = View.VISIBLE
+                btnExpandedOpenApp.text = "Open App"
                 btnExpandedStop.text = "Stop"
             }
 
@@ -669,15 +728,83 @@ class DynamicIslandOverlayController(
                 compactMusicControls.visibility = View.GONE
                 compactCallControls.visibility = View.GONE
                 compactGenericControls.visibility = View.VISIBLE
+                btnCompactSingleAction.visibility = View.GONE
 
                 expandedMusicSeekRow.visibility = View.GONE
                 expandedDetailBanner.visibility = View.VISIBLE
                 expandedMusicActions.visibility = View.GONE
                 expandedCallActions.visibility = View.GONE
                 expandedGenericActions.visibility = View.VISIBLE
+                btnExpandedOpenApp.text = "Open App"
                 btnExpandedStop.text = "Dismiss"
 
                 updateTimerUi(alert)
+            }
+
+            is LiveAlertPayload.TorchAlert -> {
+                miniLeftIcon.setImageResource(R.drawable.ic_flashlight)
+                compactArtwork.setImageResource(R.drawable.ic_flashlight)
+                expandedArtwork.setImageResource(R.drawable.ic_flashlight)
+
+                miniAudioWave.setPlaying(false)
+                miniAudioWave.visibility = View.GONE
+                miniRightText.visibility = View.VISIBLE
+                miniRightText.setTextColor(Color.parseColor("#FACC15"))
+                miniRightText.text = alert.label
+
+                compactTitle.text = alert.label
+                compactSubtitle.text = alert.detail
+                expandedTitle.text = "Flashlight Active"
+                expandedSubtitle.text = "Camera LED Torch"
+                expandedDetailBanner.text = "Tap Turn Off Torch to disable flashlight immediately"
+
+                compactMusicControls.visibility = View.GONE
+                compactCallControls.visibility = View.GONE
+                compactGenericControls.visibility = View.GONE
+                btnCompactSingleAction.visibility = View.VISIBLE
+                btnCompactSingleAction.text = "Turn Off Torch"
+                btnCompactSingleAction.setBackgroundResource(R.drawable.bg_pill_red_rect)
+
+                expandedMusicSeekRow.visibility = View.GONE
+                expandedDetailBanner.visibility = View.VISIBLE
+                expandedMusicActions.visibility = View.GONE
+                expandedCallActions.visibility = View.GONE
+                expandedGenericActions.visibility = View.VISIBLE
+                btnExpandedOpenApp.text = "Keep On"
+                btnExpandedStop.text = "Turn Off Torch"
+            }
+
+            is LiveAlertPayload.HotspotAlert -> {
+                miniLeftIcon.setImageResource(R.drawable.ic_hotspot)
+                compactArtwork.setImageResource(R.drawable.ic_hotspot)
+                expandedArtwork.setImageResource(R.drawable.ic_hotspot)
+
+                miniAudioWave.setPlaying(false)
+                miniAudioWave.visibility = View.GONE
+                miniRightText.visibility = View.VISIBLE
+                miniRightText.setTextColor(Color.parseColor("#2DD4BF"))
+                miniRightText.text = alert.title
+
+                compactTitle.text = alert.title
+                compactSubtitle.text = alert.subtitle
+                expandedTitle.text = "Personal Hotspot"
+                expandedSubtitle.text = "Wi-Fi Tethering Active"
+                expandedDetailBanner.text = alert.subtitle
+
+                compactMusicControls.visibility = View.GONE
+                compactCallControls.visibility = View.GONE
+                compactGenericControls.visibility = View.GONE
+                btnCompactSingleAction.visibility = View.VISIBLE
+                btnCompactSingleAction.text = "Hotspot Settings"
+                btnCompactSingleAction.setBackgroundResource(R.drawable.bg_pill_chip)
+
+                expandedMusicSeekRow.visibility = View.GONE
+                expandedDetailBanner.visibility = View.VISIBLE
+                expandedMusicActions.visibility = View.GONE
+                expandedCallActions.visibility = View.GONE
+                expandedGenericActions.visibility = View.VISIBLE
+                btnExpandedOpenApp.text = "Hotspot Settings"
+                btnExpandedStop.text = "Dismiss"
             }
 
             is LiveAlertPayload.ChargingAlert -> {
@@ -701,12 +828,14 @@ class DynamicIslandOverlayController(
                 compactMusicControls.visibility = View.GONE
                 compactCallControls.visibility = View.GONE
                 compactGenericControls.visibility = View.VISIBLE
+                btnCompactSingleAction.visibility = View.GONE
 
                 expandedMusicSeekRow.visibility = View.GONE
                 expandedDetailBanner.visibility = View.VISIBLE
                 expandedMusicActions.visibility = View.GONE
                 expandedCallActions.visibility = View.GONE
                 expandedGenericActions.visibility = View.VISIBLE
+                btnExpandedOpenApp.text = "Battery"
                 btnExpandedStop.text = "Dismiss"
             }
         }
@@ -732,6 +861,16 @@ class DynamicIslandOverlayController(
             accent = Color.parseColor("#38BDF8")
             if (preset.id == "pure_oled_black" || preset.id == "charcoal") {
                 border = Color.parseColor("#0C4A6E")
+            }
+        } else if (alert is LiveAlertPayload.TorchAlert) {
+            accent = Color.parseColor("#FACC15")
+            if (preset.id == "pure_oled_black" || preset.id == "charcoal") {
+                border = Color.parseColor("#854D0E")
+            }
+        } else if (alert is LiveAlertPayload.HotspotAlert) {
+            accent = Color.parseColor("#2DD4BF")
+            if (preset.id == "pure_oled_black" || preset.id == "charcoal") {
+                border = Color.parseColor("#115E59")
             }
         }
 
@@ -835,6 +974,7 @@ class DynamicIslandOverlayController(
             is LiveAlertPayload.CallAlert -> alert.contentIntent
             is LiveAlertPayload.NavigationAlert -> alert.contentIntent
             is LiveAlertPayload.TimerAlert -> alert.contentIntent
+            is LiveAlertPayload.HotspotAlert -> alert.contentIntent
             else -> null
         }
         if (pendingIntent != null) {
@@ -845,22 +985,26 @@ class DynamicIslandOverlayController(
             } catch (_: Throwable) {
             }
         }
-        val pkg = when (alert) {
-            is LiveAlertPayload.MusicAlert -> alert.packageName
-            is LiveAlertPayload.CallAlert -> alert.packageName
-            is LiveAlertPayload.NavigationAlert -> alert.packageName
-            is LiveAlertPayload.TimerAlert -> alert.packageName
-            is LiveAlertPayload.ChargingAlert -> Intent.ACTION_POWER_USAGE_SUMMARY
-        }
-        if (alert is LiveAlertPayload.ChargingAlert) {
-            try {
-                context.startActivity(Intent(Intent.ACTION_POWER_USAGE_SUMMARY).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
-            } catch (_: Throwable) {
+        when (alert) {
+            is LiveAlertPayload.ChargingAlert -> {
+                try {
+                    context.startActivity(Intent(Intent.ACTION_POWER_USAGE_SUMMARY).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                } catch (_: Throwable) {
+                }
             }
-        } else {
-            AlertStateBus.actionDelegate?.onOpenPackage(pkg)
+            is LiveAlertPayload.HotspotAlert -> {
+                AlertStateBus.handleOpenHotspotSettings()
+            }
+            is LiveAlertPayload.TorchAlert -> {
+                transitionToStage(AlertStage.MINI_PILL)
+                return
+            }
+            is LiveAlertPayload.MusicAlert -> AlertStateBus.actionDelegate?.onOpenPackage(alert.packageName)
+            is LiveAlertPayload.CallAlert -> AlertStateBus.actionDelegate?.onOpenPackage(alert.packageName)
+            is LiveAlertPayload.NavigationAlert -> AlertStateBus.actionDelegate?.onOpenPackage(alert.packageName)
+            is LiveAlertPayload.TimerAlert -> AlertStateBus.actionDelegate?.onOpenPackage(alert.packageName)
         }
         transitionToStage(AlertStage.MINI_PILL)
     }

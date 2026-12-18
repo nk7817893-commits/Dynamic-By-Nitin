@@ -9,9 +9,10 @@ import com.realme.livealerts.hyperos.model.AlertCategory
  *
  * Guarantees that regular chat / WhatsApp / SMS / email / social messages NEVER
  * appear in the Dynamic Bar. Allows ONLY:
- *  - Active / Incoming Calls
+ *  - Active / Incoming / Outgoing Calls (CallStyle, CATEGORY_CALL, Dialer/InCallUI)
  *  - Live Navigation / Location / Ride / Delivery tracking
  *  - Active Timers / Stopwatches
+ *  - Ongoing Personal Hotspot / Tethering status
  */
 object SmartNotificationFilter {
 
@@ -42,6 +43,14 @@ object SmartNotificationFilter {
         "com.xiaomi.mms"
     )
 
+    private val DIALER_CALL_PACKAGES = setOf(
+        "com.google.android.dialer",
+        "com.android.incallui",
+        "com.android.dialer",
+        "com.xiaomi.incallui",
+        "com.android.server.telecom"
+    )
+
     private val NAVIGATION_TRACKING_PACKAGES = setOf(
         "com.google.android.apps.maps",
         "com.waze",
@@ -63,6 +72,15 @@ object SmartNotificationFilter {
         "com.oneplus.deskclock"
     )
 
+    private val HOTSPOT_PACKAGES = setOf(
+        "android",
+        "com.android.settings",
+        "com.xiaomi.tethering",
+        "com.miui.securitycenter",
+        "com.android.networkstack.tethering",
+        "com.google.android.networkstack.tethering"
+    )
+
     private val NAVIGATION_KEYWORDS = listOf(
         "min away", "mins away", "arriving", "eta", "on the way", "heading to",
         "turn left", "turn right", "keep left", "keep right", "continue on",
@@ -79,6 +97,7 @@ object SmartNotificationFilter {
         val extras = notification.extras ?: return null
         val pkg = sbn.packageName.orEmpty()
         val category = notification.category.orEmpty()
+        val template = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
         val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
 
         // 1. Reject group summary shells
@@ -90,8 +109,8 @@ object SmartNotificationFilter {
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
 
-        // 2. Allow Active/Incoming Calls (even from WhatsApp/Telegram if CATEGORY_CALL)
-        if (category == Notification.CATEGORY_CALL) {
+        // 2. Active / Incoming / Outgoing Phone & VoIP Calls
+        if (isActiveCallNotification(pkg, category, template, isOngoing, title, text)) {
             val caller = title.ifBlank { "Active Call" }
             val status = text.ifBlank { "Ongoing call" }
             return MatchResult(
@@ -107,7 +126,17 @@ object SmartNotificationFilter {
             return null
         }
 
-        // 4. Live Navigation / Location / Tracking
+        // 4. Ongoing Personal Hotspot / Tethering notifications
+        if (isHotspotNotification(pkg, isOngoing, title, text, subText)) {
+            return MatchResult(
+                category = AlertCategory.HOTSPOT,
+                title = title.ifBlank { "Hotspot ON" },
+                subtitle = text.ifBlank { subText.ifBlank { "Personal Hotspot is active" } },
+                statusChip = "Hotspot ON"
+            )
+        }
+
+        // 5. Live Navigation / Location / Tracking
         if (isNavigationOrTracking(pkg, category, isOngoing, title, text, subText)) {
             val displayTitle = title.ifBlank { "Live Navigation" }
             val displaySub = text.ifBlank { subText.ifBlank { "Live tracking active" } }
@@ -120,7 +149,7 @@ object SmartNotificationFilter {
             )
         }
 
-        // 5. Active Timers / Stopwatches
+        // 6. Active Timers / Stopwatches
         if (isActiveTimer(pkg, category, isOngoing, extras, title, text)) {
             val showChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
             val isCountDown = extras.getBoolean("android.chronometerCountDown", false)
@@ -145,6 +174,48 @@ object SmartNotificationFilter {
         return null
     }
 
+    internal fun isActiveCallNotification(
+        packageName: String,
+        category: String,
+        template: String,
+        isOngoing: Boolean,
+        title: String,
+        text: String
+    ): Boolean {
+        val combined = "$title $text".lowercase()
+        if (category == Notification.CATEGORY_MISSED_CALL ||
+            combined.contains("missed call") ||
+            combined.contains("voicemail")
+        ) {
+            return false
+        }
+        if (category == Notification.CATEGORY_CALL) {
+            return true
+        }
+        if (template.contains("CallStyle", ignoreCase = true)) {
+            return true
+        }
+        if (packageName in DIALER_CALL_PACKAGES && isOngoing) {
+            return true
+        }
+        return false
+    }
+
+    internal fun isHotspotNotification(
+        packageName: String,
+        isOngoing: Boolean,
+        title: String,
+        text: String,
+        subText: String
+    ): Boolean {
+        if (!isOngoing) return false
+        val combined = "$title $text $subText".lowercase()
+        val hasHotspotKeyword = combined.contains("hotspot") || combined.contains("tethering")
+        if (!hasHotspotKeyword) return false
+        return packageName in HOTSPOT_PACKAGES || combined.contains("personal hotspot") ||
+            combined.contains("portable hotspot") || combined.contains("connected")
+    }
+
     internal fun isBlockedMessageNotification(
         packageName: String,
         category: String,
@@ -164,7 +235,6 @@ object SmartNotificationFilter {
         if (packageName in BLOCKED_CHAT_PACKAGES && !isOngoing) {
             return true
         }
-        // Even if ongoing on WhatsApp (e.g., WhatsApp backup or web login), ignore unless live location
         if (packageName in BLOCKED_CHAT_PACKAGES) {
             val text = notification.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.lowercase().orEmpty()
             if (!text.contains("live location")) {
