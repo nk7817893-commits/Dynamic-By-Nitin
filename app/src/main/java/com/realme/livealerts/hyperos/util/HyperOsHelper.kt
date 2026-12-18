@@ -23,8 +23,8 @@ object HyperOsHelper {
         val enabledServices = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
         val targetClass = LiveAlertsAccessibilityService::class.java.name
         return enabledServices.any {
-            val si = it.resolveInfo?.serviceInfo
-            si?.packageName == context.packageName && si.name == targetClass
+            val info = it.resolveInfo?.serviceInfo
+            info?.packageName == context.packageName && info.name == targetClass
         }
     }
 
