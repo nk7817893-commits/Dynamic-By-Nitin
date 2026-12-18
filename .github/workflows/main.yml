@@ -19,13 +19,10 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: 3. Setup Android SDK & Accept Licenses
-        uses: android-actions/setup-android@v3
-
-      - name: 4. Cache Gradle Packages
+      - name: 3. Cache Gradle Packages
         uses: gradle/actions/setup-gradle@v4
 
-      - name: 5. Fix gradlew Permissions or Generate Wrapper
+      - name: 4. Fix gradlew Permissions or Generate Wrapper
         run: |
           if [ -f "./gradlew" ]; then
             chmod +x gradlew
@@ -34,10 +31,10 @@ jobs:
             chmod +x gradlew
           fi
 
-      - name: 6. Build Release/Debug APK
+      - name: 5. Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
 
-      - name: 7. Upload Ready APK
+      - name: 6. Upload Ready APK
         uses: actions/upload-artifact@v4
         if: success()
         with:
